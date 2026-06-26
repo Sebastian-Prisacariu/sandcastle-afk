@@ -51,6 +51,13 @@ enforced; `SANDCASTLE_PROTECTED_BRANCHES` only adds to it.
 - Pi session files: captured in the PR body when available
 - PR body: includes logs, Pi session IDs/files, and the latest review result
 
+## Lint & format
+
+`.sandcastle/` is vendored tooling that `init` regenerates, so it is excluded from the app's
+own ESLint and Prettier (the installer adds it to `.eslintignore` / the flat config's `ignores`
+and to `.prettierignore`). Don't lint or reformat these files — your edits would be overwritten
+on the next `init` anyway. Change behavior via `.sandcastle/.env` instead.
+
 ## Upgrading
 
 Re-run `sandcastle-afk init` from the repo root. It refreshes the generic files
