@@ -1,0 +1,192 @@
+#!/bin/sh
+# sandcastle-afk — scaffold the AFK agent workflow into a repo.
+#
+# Usage:
+#   sandcastle-afk init [--dir <path>] [--base <branch>] [--force]
+#
+# Detects package manager, Node version, and base branch, then drops a generic
+# .sandcastle/ into the repo and patches package.json. Idempotent — safe to re-run
+# to upgrade the generic files. --force also overwrites .env and Dockerfile.
+set -eu
+
+# --- locate this script's real directory (handles being symlinked onto PATH) ---
+resolve_dir() {
+  src="$1"
+  while [ -h "$src" ]; do
+    dir=$(cd -P "$(dirname "$src")" >/dev/null 2>&1 && pwd)
+    src=$(readlink "$src")
+    case "$src" in /*) ;; *) src="$dir/$src" ;; esac
+  done
+  cd -P "$(dirname "$src")" >/dev/null 2>&1 && pwd
+}
+BIN_DIR=$(resolve_dir "$0")
+ROOT_DIR=$(cd "$BIN_DIR/.." && pwd)
+TEMPLATE_DIR="$ROOT_DIR/template"
+
+die() { printf 'sandcastle-afk: %s\n' "$1" >&2; exit 1; }
+info() { printf '  %s\n' "$1"; }
+
+[ -d "$TEMPLATE_DIR" ] || die "template dir not found at $TEMPLATE_DIR"
+
+# --- args ---
+CMD="${1:-}"
+[ "$CMD" = "init" ] || die "unknown command '${CMD:-}'. Usage: sandcastle-afk init [--dir <path>] [--base <branch>] [--force]"
+shift
+
+TARGET=""
+BASE_OVERRIDE=""
+FORCE=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dir) TARGET="${2:-}"; shift 2 ;;
+    --base) BASE_OVERRIDE="${2:-}"; shift 2 ;;
+    --force) FORCE=1; shift ;;
+    *) die "unknown flag '$1'" ;;
+  esac
+done
+
+command -v node >/dev/null 2>&1 || die "node is required (install Node 20.12+ / 24)."
+
+# --- find repo root ---
+if [ -n "$TARGET" ]; then
+  cd "$TARGET" || die "cannot cd into $TARGET"
+fi
+REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || die "not inside a git repository (cd into your repo or pass --dir)."
+cd "$REPO_ROOT"
+[ -f package.json ] || die "no package.json at repo root ($REPO_ROOT) — this scaffolder targets Node/TS projects."
+
+printf 'Setting up sandcastle-afk in %s\n' "$REPO_ROOT"
+
+# --- detect package manager from lockfiles, then packageManager field ---
+PM=""
+if   [ -f pnpm-lock.yaml ]; then PM=pnpm
+elif [ -f yarn.lock ];      then PM=yarn
+elif [ -f bun.lockb ] || [ -f bun.lock ]; then PM=bun
+elif [ -f package-lock.json ]; then PM=npm
+fi
+
+# --- node helper: emits PM (if undetected), PM_VERSION, NODE_MAJOR from package.json ---
+DETECT=$(PM_HINT="$PM" node - <<'NODE'
+const fs = require("fs");
+const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+let pm = process.env.PM_HINT || "";
+let pmVersion = "";
+const field = pkg.packageManager || "";
+const m = field.match(/^([a-z]+)@([0-9][^+]*)/i);
+if (m) { if (!pm) pm = m[1]; pmVersion = m[2]; }
+if (!pm) pm = "npm";
+let nodeMajor = "";
+const eng = (pkg.engines && pkg.engines.node) || "";
+const nm = eng.match(/(\d+)/);
+if (nm) nodeMajor = nm[1];
+process.stdout.write(`PM=${pm}\nPM_VERSION=${pmVersion}\nNODE_MAJOR=${nodeMajor}\n`);
+NODE
+)
+eval "$DETECT"
+[ -n "$PM" ] || PM=npm
+[ -n "$NODE_MAJOR" ] || NODE_MAJOR=22
+
+NODE_IMAGE="node:${NODE_MAJOR}-bookworm"
+
+case "$PM" in
+  pnpm) INSTALL_CMD="pnpm install"
+        if [ -n "$PM_VERSION" ]; then PM_BOOTSTRAP="RUN corepack enable && corepack prepare pnpm@${PM_VERSION} --activate"
+        else PM_BOOTSTRAP="RUN corepack enable && corepack prepare pnpm@latest --activate"; fi ;;
+  yarn) INSTALL_CMD="yarn install"
+        if [ -n "$PM_VERSION" ]; then PM_BOOTSTRAP="RUN corepack enable && corepack prepare yarn@${PM_VERSION} --activate"
+        else PM_BOOTSTRAP="RUN corepack enable"; fi ;;
+  bun)  INSTALL_CMD="bun install"
+        PM_BOOTSTRAP="RUN npm install -g bun" ;;
+  *)    PM=npm; INSTALL_CMD="npm install"
+        PM_BOOTSTRAP="# npm ships with the node base image — no extra bootstrap needed" ;;
+esac
+
+# --- detect base branch: --base > gh default > origin/HEAD > main ---
+BASE_BRANCH="$BASE_OVERRIDE"
+if [ -z "$BASE_BRANCH" ]; then
+  BASE_BRANCH=$(gh repo view --json defaultBranchRef -q .defaultBranchRef.name 2>/dev/null || true)
+fi
+if [ -z "$BASE_BRANCH" ]; then
+  BASE_BRANCH=$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's@^origin/@@' || true)
+fi
+[ -n "$BASE_BRANCH" ] || BASE_BRANCH=main
+
+info "package manager : $PM${PM_VERSION:+ $PM_VERSION}"
+info "node image      : $NODE_IMAGE"
+info "install command : $INSTALL_CMD"
+info "base branch     : $BASE_BRANCH"
+
+# --- write files ---
+mkdir -p .sandcastle/logs
+
+# Generic files: always refreshed (they carry no project-specific state).
+cp "$TEMPLATE_DIR/main.ts"             .sandcastle/main.ts
+cp "$TEMPLATE_DIR/implement-prompt.md" .sandcastle/implement-prompt.md
+cp "$TEMPLATE_DIR/review-prompt.md"    .sandcastle/review-prompt.md
+cp "$TEMPLATE_DIR/README.md"           .sandcastle/README.md
+cp "$TEMPLATE_DIR/gitignore"           .sandcastle/.gitignore
+cp "$TEMPLATE_DIR/env.example"         .sandcastle/.env.example
+
+render() { # <tmpl> <out>
+  SC_BASE_BRANCH="$BASE_BRANCH" SC_INSTALL_CMD="$INSTALL_CMD" \
+  SC_NODE_IMAGE="$NODE_IMAGE" SC_PM_BOOTSTRAP="$PM_BOOTSTRAP" \
+  node - "$1" "$2" <<'NODE'
+const fs = require("fs");
+const [, , tmpl, out] = process.argv;
+const map = {
+  "@@BASE_BRANCH@@": process.env.SC_BASE_BRANCH,
+  "@@INSTALL_CMD@@": process.env.SC_INSTALL_CMD,
+  "@@NODE_IMAGE@@": process.env.SC_NODE_IMAGE,
+  "@@PM_BOOTSTRAP@@": process.env.SC_PM_BOOTSTRAP,
+};
+let s = fs.readFileSync(tmpl, "utf8");
+for (const [k, v] of Object.entries(map)) s = s.split(k).join(v ?? "");
+fs.writeFileSync(out, s);
+NODE
+}
+
+# Project-specific files: only written when missing, unless --force.
+write_if_absent() { # <tmpl> <out>
+  if [ -f "$2" ] && [ "$FORCE" -ne 1 ]; then
+    info "kept existing $(printf '%s' "$2" | sed "s#^$REPO_ROOT/##") (use --force to regenerate)"
+  else
+    render "$1" "$2"
+  fi
+}
+write_if_absent "$TEMPLATE_DIR/env.tmpl"        .sandcastle/.env
+write_if_absent "$TEMPLATE_DIR/Dockerfile.tmpl" .sandcastle/Dockerfile
+
+# --- patch package.json (idempotent) ---
+node - <<'NODE'
+const fs = require("fs");
+const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+pkg.scripts = pkg.scripts || {};
+let changed = false;
+const setScript = (k, v) => { if (pkg.scripts[k] !== v) { pkg.scripts[k] = v; changed = true; } };
+setScript("sandcastle", "tsx .sandcastle/main.ts");
+setScript("sandcastle:build-image", "sandcastle docker build-image");
+pkg.devDependencies = pkg.devDependencies || {};
+const ensureDep = (name, range) => {
+  if (!pkg.dependencies?.[name] && !pkg.devDependencies[name]) { pkg.devDependencies[name] = range; changed = true; }
+};
+ensureDep("@ai-hero/sandcastle", "^0.10.0");
+ensureDep("tsx", "^4.22.0");
+if (changed) {
+  const indent = /\t/.test(fs.readFileSync("package.json", "utf8").split("\n")[1] || "") ? "\t" : 2;
+  fs.writeFileSync("package.json", JSON.stringify(pkg, null, indent) + "\n");
+  console.log("  patched package.json (scripts + devDependencies)");
+} else {
+  console.log("  package.json already configured");
+}
+NODE
+
+cat <<EOF
+
+Done. Next steps:
+  1. $INSTALL_CMD                       # pull in @ai-hero/sandcastle + tsx
+  2. $PM run sandcastle:build-image     # build the sandbox Docker image (Docker must be running)
+  3. Label a GitHub issue 'ready-for-agent' and add an '## Agent Brief' section
+  4. $PM run sandcastle                 # pick up ready issues and open PRs
+
+Tune knobs in .sandcastle/.env. Commit .sandcastle/ (the .env stays gitignored).
+EOF
